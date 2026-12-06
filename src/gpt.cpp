@@ -815,6 +815,11 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
             return false;
         }
         if (start_epoch == tcfg.epochs) {
+            if (!resumed.has_opt || resumed.t <= 0) {
+                printf("ERROR: checkpoint epoch %d is marked complete but has no optimizer progress\n",
+                       start_epoch);
+                return false;
+            }
             if (tcfg.verbose) printf("  training already complete (epoch %d)\n", start_epoch);
             return true;
         }
@@ -853,6 +858,11 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
 
     auto data = tok.encode(text);
     if (tcfg.verbose) printf("  encoded: %d tokens\n", (int)data.size());
+    if (data.size() < (size_t)cfg.max_len + 2) {
+        printf("ERROR: dataset too short for training: need at least %d tokens for ctx=%d, got %zu\n",
+               cfg.max_len + 2, cfg.max_len, data.size());
+        return false;
+    }
 
     GPT gpt(cfg.vocab, cfg.dim, cfg.blocks, cfg.max_len);
     AdamW opt(0.001f, 0.0f);

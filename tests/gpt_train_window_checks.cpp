@@ -1,0 +1,143 @@
+// Regression checks for TASK 005 (T4-01/T4-02):
+// - training must reject datasets that yield zero training windows
+// - resume must reject "complete" checkpoints that have no optimizer progress
+// Existing successful train/resume behavior remains the control.
+#define main gpt_cli_main
+#include "../src/gpt.cpp"
+#undef main
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+
+namespace fs = std::filesystem;
+
+static bool write_text(const fs::path& p, const std::string& s) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(s.data(), (std::streamsize)s.size());
+    return f.good();
+}
+
+static size_t file_size_or_zero(const fs::path& p) {
+    std::error_code ec;
+    auto n = fs::file_size(p, ec);
+    return ec ? 0 : (size_t)n;
+}
+
+int main() {
+    int fails = 0;
+    auto expect = [&](bool cond, const char* name) {
+        if (cond) printf("PASS %s\n", name);
+        else { printf("FAIL %s\n", name); fails++; }
+    };
+
+    const fs::path dir = fs::temp_directory_path() / "shade_gpt_train_window_checks";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    const fs::path empty = dir / "empty.txt";
+    const fs::path short_txt = dir / "short.txt";
+    const fs::path ok_txt = dir / "ok.txt";
+    const fs::path out_empty = dir / "empty.bin";
+    const fs::path out_short = dir / "short.bin";
+    const fs::path out_ok = dir / "ok.bin";
+    const fs::path out_bad_complete = dir / "bad_complete.bin";
+    const fs::path out_good_complete = dir / "good_complete.bin";
+
+    expect(write_text(empty, ""), "fixture: empty dataset written");
+    // With max_len=4 the model needs at least 6 encoded tokens (>= max_len+2).
+    // "a b c" encodes to BOS + 3 words + EOS = 5 tokens => zero windows.
+    expect(write_text(short_txt, "a b c\n"), "fixture: short dataset written");
+    // Enough words to produce training windows for max_len=4.
+    expect(write_text(ok_txt,
+        "one two three four five six seven eight nine ten "
+        "one two three four five six seven eight nine ten\n"),
+        "fixture: sufficient dataset written");
+
+    GPTTrainConfig cfg{};
+    cfg.dim = 8;
+    cfg.blocks = 1;
+    cfg.max_len = 4;
+    cfg.epochs = 1;
+    cfg.max_chars = 2000;
+    cfg.batch_size = 1;
+    cfg.verbose = false;
+
+    // ---- T4-01: empty dataset ----
+    std::remove(out_empty.string().c_str());
+    expect(!train_gpt(empty.string(), out_empty.string(), false, cfg),
+           "T4-01: empty dataset is rejected");
+    expect(!fs::exists(out_empty), "T4-01: empty dataset does not create checkpoint");
+
+    // ---- T4-01: too short / zero windows ----
+    std::remove(out_short.string().c_str());
+    expect(!train_gpt(short_txt.string(), out_short.string(), false, cfg),
+           "T4-01: too-short dataset is rejected");
+    expect(!fs::exists(out_short), "T4-01: too-short dataset does not create checkpoint");
+
+    // ---- Control: normal training still works ----
+    std::remove(out_ok.string().c_str());
+    expect(train_gpt(ok_txt.string(), out_ok.string(), false, cfg),
+           "control: sufficient dataset trains successfully");
+    expect(fs::exists(out_ok) && file_size_or_zero(out_ok) > 0,
+           "control: sufficient dataset writes checkpoint");
+
+    GPTConfig rcfg{}; Tokenizer rtok; std::vector<Tensor> rweights; GPTResume rres;
+    bool rok = read_gpt_checkpoint(out_ok.string(), rcfg, rtok, rweights,
+                                   Tokenizer::MAX_BYTES, &rres);
+    expect(rok, "control: checkpoint readable");
+    if (rok) {
+        expect(rres.epoch == cfg.epochs && rres.has_opt && rres.t > 0,
+               "control: checkpoint has completed epoch and optimizer progress");
+        expect(rres.m.size() == rweights.size() && rres.v.size() == rweights.size(),
+               "control: optimizer moments present");
+    }
+
+    // ---- T4-02: crafted "complete" checkpoint with no optimizer progress ----
+    // This models the artifact T4-01 could publish: epoch == epochs, t == 0.
+    // save_gpt accepts it (t==0 is storable); resume must reject it.
+    {
+        GPT gpt(rcfg.vocab, rcfg.dim, rcfg.blocks, rcfg.max_len);
+        auto params = gpt.params();
+        GPTResume bad{};
+        bad.epoch = cfg.epochs;
+        bad.rand_seed = 42;
+        bad.rand_calls = 0;
+        bad.has_opt = true;
+        bad.t = 0;
+        bad.batch_size = cfg.batch_size;
+        bad.m.reserve(params.size());
+        bad.v.reserve(params.size());
+        for (auto* p : params) {
+            bad.m.emplace_back(p->rows, p->cols, 0.0f);
+            bad.v.emplace_back(p->rows, p->cols, 0.0f);
+        }
+        expect(save_gpt(out_bad_complete.string(), gpt, rtok, &bad),
+               "T4-02 setup: crafted complete/t=0 checkpoint is storable");
+
+        GPTConfig bcfg{}; Tokenizer btok; std::vector<Tensor> bweights; GPTResume bres;
+        expect(read_gpt_checkpoint(out_bad_complete.string(), bcfg, btok, bweights,
+                                   Tokenizer::MAX_BYTES, &bres) &&
+               bres.epoch == cfg.epochs && bres.t == 0 && bres.has_opt,
+               "T4-02 setup: crafted checkpoint reads back as complete/t=0");
+
+        expect(!train_gpt(ok_txt.string(), out_bad_complete.string(), true, cfg),
+               "T4-02: resume rejects complete checkpoint with no optimizer progress");
+    }
+
+    // ---- T4-02 control: legitimate completed checkpoint is accepted ----
+    std::remove(out_good_complete.string().c_str());
+    expect(train_gpt(ok_txt.string(), out_good_complete.string(), false, cfg),
+           "T4-02 control: complete checkpoint created");
+    expect(train_gpt(ok_txt.string(), out_good_complete.string(), true, cfg),
+           "T4-02 control: legitimate complete checkpoint is accepted");
+
+    if (fails) {
+        printf("FAILED: %d\n", fails);
+        return 1;
+    }
+    printf("All train-window checks passed.\n");
+    return 0;
+}
