@@ -1073,6 +1073,8 @@ int main(int argc, char** argv) {
     bool train = true;
     bool resume = false;
     bool load_seen = false;
+    bool load_path_seen = false;
+    bool prompt_seen = false;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -1089,14 +1091,41 @@ int main(int argc, char** argv) {
         } else if (a == "--load") {
             train = false;
             load_seen = true;
-            if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
+            load_path_seen = false;
+            if (i + 1 < argc && !std::string(argv[i + 1]).empty() && argv[i + 1][0] != '-') {
+                model_path = argv[++i];
+                load_path_seen = true;
+            } else if (i + 1 < argc && std::string(argv[i + 1]).empty()) {
+                printf("ERROR: --load requires a model path\n"
+                       "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
+                       "                  --resume|--continue [model.bin] |\n"
+                       "                  --load <model.bin> [--prompt] \"text\"]\n");
+                return 1;
+            }
         } else if (a == "--prompt" || a == "--data" || a == "--model") {
             if (i + 1 < argc) {
-                if (a == "--prompt") prompt = argv[++i];
-                else if (a == "--data") data_path = argv[++i];
+                if (a == "--prompt") {
+                    prompt_seen = true;
+                    std::string v = argv[++i];
+                    if (v == "--load" || v == "--prompt" || v == "--data" || v == "--model" ||
+                        v == "--train" || v == "--resume" || v == "--continue") {
+                        printf("ERROR: --prompt requires a value\n"
+                               "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
+                               "                  --resume|--continue [model.bin] |\n"
+                               "                  --load <model.bin> [--prompt] \"text\"]\n");
+                        return 1;
+                    }
+                    prompt = v;
+                } else if (a == "--data") data_path = argv[++i];
                 else model_path = argv[++i];
+            } else if (a == "--prompt") {
+                printf("ERROR: --prompt requires a value\n"
+                       "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
+                       "                  --resume|--continue [model.bin] |\n"
+                       "                  --load <model.bin> [--prompt] \"text\"]\n");
+                return 1;
             }
-        } else if (!a.empty() && a[0] != '-' && load_seen && prompt.empty()) {
+        } else if (!a.empty() && a[0] != '-' && load_seen && !prompt_seen && prompt.empty()) {
             prompt = a; // positional prompt, e.g. --load model.bin "hello"
         } else {
             printf("Unknown argument: %s\n"
@@ -1110,6 +1139,20 @@ int main(int argc, char** argv) {
     if (train) {
         return train_gpt(data_path, model_path, resume) ? 0 : 1;
     } else {
+        if (!load_path_seen) {
+            printf("ERROR: --load requires a model path\n"
+                   "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
+                   "                  --resume|--continue [model.bin] |\n"
+                   "                  --load <model.bin> [--prompt] \"text\"]\n");
+            return 1;
+        }
+        if (prompt.empty()) {
+            printf("ERROR: --load requires a non-empty prompt\n"
+                   "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
+                   "                  --resume|--continue [model.bin] |\n"
+                   "                  --load <model.bin> [--prompt] \"text\"]\n");
+            return 1;
+        }
         return infer_gpt(model_path, prompt) ? 0 : 1;
     }
     return 0;
