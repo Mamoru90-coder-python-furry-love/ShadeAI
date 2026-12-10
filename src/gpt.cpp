@@ -1075,63 +1075,105 @@ int main(int argc, char** argv) {
     bool load_seen = false;
     bool load_path_seen = false;
     bool prompt_seen = false;
+    bool data_seen = false;
+    bool model_seen = false;
+
+    auto is_known_flag = [](const std::string& s) {
+        return s == "--load" || s == "--prompt" || s == "--data" || s == "--model" ||
+               s == "--train" || s == "--resume" || s == "--continue";
+    };
+    auto is_ws_only = [](const std::string& s) {
+        for (unsigned char c : s) if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return false;
+        return !s.empty();
+    };
+    auto usage = []() {
+        printf("Usage: shade.exe [--train [data.txt] [model.bin] |\n"
+               "                  --resume|--continue [model.bin] |\n"
+               "                  --load <model.bin> [--prompt] \"text\"]\n");
+    };
+    auto err = [&](const char* msg) -> int {
+        printf("ERROR: %s\n", msg);
+        usage();
+        return 1;
+    };
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
-        if (a == "--train") {
+        std::string key = a;
+        std::string eq_value;
+        bool has_eq = false;
+        size_t eq = a.find('=');
+        if (eq != std::string::npos && a.rfind("--", 0) == 0) {
+            key = a.substr(0, eq);
+            eq_value = a.substr(eq + 1);
+            has_eq = true;
+        }
+
+        if (key == "--train") {
+            if (has_eq) return err("--train does not take a value");
             train = true;
             resume = false;
             if (i + 1 < argc && argv[i + 1][0] != '-') data_path = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
-        } else if (a == "--resume" || a == "--continue") {
+        } else if (key == "--resume" || key == "--continue") {
             // Both spellings are accepted: older launch scripts use --continue.
+            if (has_eq) return err("--resume/--continue does not take a value");
             train = true;
             resume = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
-        } else if (a == "--load") {
+        } else if (key == "--load") {
+            if (load_seen) return err("duplicate --load");
             train = false;
             load_seen = true;
             load_path_seen = false;
-            if (i + 1 < argc && !std::string(argv[i + 1]).empty() && argv[i + 1][0] != '-') {
-                model_path = argv[++i];
-                load_path_seen = true;
-            } else if (i + 1 < argc && std::string(argv[i + 1]).empty()) {
-                printf("ERROR: --load requires a model path\n"
-                       "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-                       "                  --resume|--continue [model.bin] |\n"
-                       "                  --load <model.bin> [--prompt] \"text\"]\n");
-                return 1;
+            std::string v;
+            bool have_v = false;
+            if (has_eq) { v = eq_value; have_v = true; }
+            else if (i + 1 < argc) { v = argv[i + 1]; have_v = true; }
+            if (!have_v || v.empty() || (!has_eq && v[0] == '-')) {
+                if (have_v && v.empty()) return err("--load requires a model path");
+                if (!have_v) return err("--load requires a model path");
+                // next token is a flag-like arg: missing path
+                return err("--load requires a model path");
             }
-        } else if (a == "--prompt" || a == "--data" || a == "--model") {
-            if (i + 1 < argc) {
-                if (a == "--prompt") {
-                    prompt_seen = true;
-                    std::string v = argv[++i];
-                    if (v == "--load" || v == "--prompt" || v == "--data" || v == "--model" ||
-                        v == "--train" || v == "--resume" || v == "--continue") {
-                        printf("ERROR: --prompt requires a value\n"
-                               "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-                               "                  --resume|--continue [model.bin] |\n"
-                               "                  --load <model.bin> [--prompt] \"text\"]\n");
-                        return 1;
-                    }
-                    prompt = v;
-                } else if (a == "--data") data_path = argv[++i];
-                else model_path = argv[++i];
-            } else if (a == "--prompt") {
-                printf("ERROR: --prompt requires a value\n"
-                       "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-                       "                  --resume|--continue [model.bin] |\n"
-                       "                  --load <model.bin> [--prompt] \"text\"]\n");
-                return 1;
+            if (!has_eq) ++i;
+            model_path = v;
+            load_path_seen = true;
+        } else if (key == "--prompt" || key == "--data" || key == "--model") {
+            std::string v;
+            bool have_v = false;
+            if (has_eq) { v = eq_value; have_v = true; }
+            else if (i + 1 < argc) { v = argv[i + 1]; have_v = true; }
+
+            if (key == "--prompt") {
+                if (prompt_seen) return err("duplicate --prompt");
+                prompt_seen = true;
+                if (!have_v) return err("--prompt requires a value");
+                // Space form: reject flag-like values to avoid consuming options (CLI-04).
+                // Equals form: allow literal value (CLI-08), including values starting with '-'.
+                if (!has_eq && !v.empty() && v[0] == '-') return err("--prompt requires a value");
+                if (v.empty() || is_ws_only(v)) return err("--prompt requires a non-empty prompt");
+                prompt = v;
+                if (!has_eq) ++i;
+            } else if (key == "--data") {
+                if (data_seen) return err("duplicate --data");
+                if (!have_v || v.empty() || (!has_eq && v[0] == '-')) return err("--data requires a value");
+                data_seen = true;
+                data_path = v;
+                if (!has_eq) ++i;
+            } else {
+                if (model_seen) return err("duplicate --model");
+                if (!have_v || v.empty() || (!has_eq && v[0] == '-')) return err("--model requires a value");
+                model_seen = true;
+                model_path = v;
+                if (!has_eq) ++i;
             }
         } else if (!a.empty() && a[0] != '-' && load_seen && !prompt_seen && prompt.empty()) {
+            if (is_ws_only(a)) return err("--prompt requires a non-empty prompt");
             prompt = a; // positional prompt, e.g. --load model.bin "hello"
         } else {
-            printf("Unknown argument: %s\n"
-                   "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-                   "                  --resume|--continue [model.bin] |\n"
-                   "                  --load <model.bin> [--prompt] \"text\"]\n", a.c_str());
+            printf("Unknown argument: %s\n", a.c_str());
+            usage();
             return 1;
         }
     }
@@ -1147,7 +1189,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (prompt.empty()) {
-            printf("ERROR: --load requires a non-empty prompt\n"
+            printf("ERROR: --prompt requires a non-empty prompt\n"
                    "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
                    "                  --resume|--continue [model.bin] |\n"
                    "                  --load <model.bin> [--prompt] \"text\"]\n");

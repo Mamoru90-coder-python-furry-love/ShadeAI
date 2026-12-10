@@ -10,6 +10,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
+#include <io.h>
+#include <fcntl.h>
 
 namespace fs = std::filesystem;
 
@@ -18,6 +22,31 @@ static bool write_text(const fs::path& p, const std::string& s) {
     if (!f) return false;
     f.write(s.data(), (std::streamsize)s.size());
     return f.good();
+}
+
+struct RunResult { int code = -1; std::string out; };
+
+static RunResult run_cli_capture(std::initializer_list<const char*> args) {
+    RunResult rr;
+    const fs::path tmp = fs::temp_directory_path() / "shade_cli_cap.txt";
+    std::error_code ec; fs::remove(tmp, ec);
+    int fd = _open(tmp.string().c_str(), _O_CREAT | _O_TRUNC | _O_WRONLY | _O_BINARY, 0600);
+    if (fd < 0) { rr.code = -999; rr.out = "open-failed"; return rr; }
+    int oldOut = _dup(1);
+    int oldErr = _dup(2);
+    _dup2(fd, 1);
+    _dup2(fd, 2);
+    std::vector<char*> av;
+    for (const char* a : args) av.push_back(const_cast<char*>(a));
+    rr.code = gpt_cli_main((int)av.size(), av.data());
+    fflush(stdout); fflush(stderr);
+    _dup2(oldOut, 1);
+    _dup2(oldErr, 2);
+    _close(oldOut); _close(oldErr); _close(fd);
+    std::ifstream in(tmp, std::ios::binary);
+    rr.out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    fs::remove(tmp, ec);
+    return rr;
 }
 
 int main() {
@@ -84,6 +113,159 @@ int main() {
     // OBS-04: repeated --load without a valid path invalidates previous path.
     expect(cli({ "shade", "--load", model.string().c_str(), "hello", "--load" }) == 1,
            "OBS-04 fixed: repeated --load without path is rejected");
+
+    // ---- TASK 009 (CLI audit/hardening) ----
+    // CLI-04: unknown flag-like token after --prompt (space form) must not be consumed.
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt", "--unknown" }) == 1,
+           "CLI-04: --prompt --unknown is rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt", "-x" }) == 1,
+           "CLI-04: --prompt -x is rejected");
+
+    // CLI-05: duplicate options rejected.
+    expect(cli({ "shade", "--load", model.string().c_str(), "--load", model.string().c_str(), "hello" }) == 1,
+           "CLI-05: duplicate --load rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt", "hello", "--prompt", "world" }) == 1,
+           "CLI-05: duplicate --prompt rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--data", "a.txt", "--data", "b.txt", "hello" }) == 1,
+           "CLI-05: duplicate --data rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--model", "a.bin", "--model", "b.bin", "hello" }) == 1,
+           "CLI-05: duplicate --model rejected");
+
+    // CLI-06: dangling --data/--model rejected.
+    expect(cli({ "shade", "--load", model.string().c_str(), "--data" }) == 1,
+           "CLI-06: dangling --data rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--model" }) == 1,
+           "CLI-06: dangling --model rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--data", "--prompt", "hello" }) == 1,
+           "CLI-06: --data followed by flag rejected");
+
+    // CLI-07: whitespace-only prompt rejected.
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt", "   " }) == 1,
+           "CLI-07: whitespace-only --prompt rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "   " }) == 1,
+           "CLI-07: whitespace-only positional prompt rejected");
+
+    // CLI-08: literal prompt equal to known flag via --prompt= form.
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt=--data" }) == 0,
+           "CLI-08: --prompt=--data accepted as literal prompt");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt=--unknown" }) == 0,
+           "CLI-08: --prompt=--unknown accepted as literal prompt");
+    // Equals form also works for load path.
+    expect(cli({ "shade", std::string("--load=" + model.string()).c_str(), "hello" }) == 0,
+           "CLI-08/control: --load=<path> works");
+
+    // ---- Extra audit cases requested by reviewer ----
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt=" }) == 1,
+           "AUDIT: --prompt= (empty) rejected");
+    expect(cli({ "shade", "--load=" }) == 1,
+           "AUDIT: --load= (empty) rejected");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt=hello world" }) == 0,
+           "AUDIT: --prompt=hello world preserves spaces");
+    expect(cli({ "shade", "--prompt=hello", "--load", model.string().c_str() }) == 0,
+           "AUDIT: --prompt= before --load works");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt=hello", "world" }) == 1,
+           "AUDIT: positional arg after explicit --prompt is rejected as unknown/extra");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt==hello" }) == 0,
+           "AUDIT: --prompt==hello treated as literal '=hello'");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--data=--unknown", "--prompt", "hello" }) == 0,
+           "AUDIT: --data=--unknown accepted as literal value (equals form)");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--data", "--unknown", "--prompt", "hello" }) == 1,
+           "AUDIT: --data --unknown (space form, flag-like) rejected");
+    // --model=--unknown is accepted by parser as literal value (equals form), but it overrides model_path
+    // and inference then fails to load that path. This is a semantic footgun (P3): parse ok, runtime fail.
+    expect(cli({ "shade", "--load", model.string().c_str(), "--model=--unknown", "--prompt", "hello" }) == 1,
+           "AUDIT: --model=--unknown parse-accepted as literal but load fails (semantic footgun, P3)");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt", "hello\tworld" }) == 0,
+           "AUDIT: prompt containing tab is accepted (not whitespace-only)");
+    expect(cli({ "shade", "--load", model.string().c_str(), "--prompt", "\t  \t" }) == 1,
+           "AUDIT: tab/space-only prompt rejected");
+
+    // ---- Message-text assertions (reviewer-requested) ----
+    {
+        auto r = run_cli_capture({"shade", "--load"});
+        expect(r.code == 1 && r.out.find("ERROR: --load requires a model path") != std::string::npos,
+               "MSG: missing --load value message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load="});
+        expect(r.code == 1 && r.out.find("ERROR: --load requires a model path") != std::string::npos,
+               "MSG: empty --load= message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--load", model.string().c_str(), "hello"});
+        expect(r.code == 1 && r.out.find("ERROR: duplicate --load") != std::string::npos,
+               "MSG: duplicate --load message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--prompt", "hello", "--prompt", "world"});
+        expect(r.code == 1 && r.out.find("ERROR: duplicate --prompt") != std::string::npos,
+               "MSG: duplicate --prompt message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--data"});
+        expect(r.code == 1 && r.out.find("ERROR: --data requires a value") != std::string::npos,
+               "MSG: dangling --data message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--model"});
+        expect(r.code == 1 && r.out.find("ERROR: --model requires a value") != std::string::npos,
+               "MSG: dangling --model message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--data", "a.txt", "--data", "b.txt", "hello"});
+        expect(r.code == 1 && r.out.find("ERROR: duplicate --data") != std::string::npos,
+               "MSG: duplicate --data message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--model", "a.bin", "--model", "b.bin", "hello"});
+        expect(r.code == 1 && r.out.find("ERROR: duplicate --model") != std::string::npos,
+               "MSG: duplicate --model message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--prompt="});
+        expect(r.code == 1 && r.out.find("ERROR: --prompt requires a non-empty prompt") != std::string::npos,
+               "MSG: empty --prompt= message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str()});
+        expect(r.code == 1 && r.out.find("ERROR: --prompt requires a non-empty prompt") != std::string::npos,
+               "MSG: --load without prompt message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--data="});
+        expect(r.code == 1 && r.out.find("ERROR: --data requires a value") != std::string::npos,
+               "MSG: empty --data= message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--model="});
+        expect(r.code == 1 && r.out.find("ERROR: --model requires a value") != std::string::npos,
+               "MSG: empty --model= message");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--data=__no_such_data__.txt", "--model=__no_such_model__.bin"});
+        expect(r.code == 1 && r.out.find("ERROR: can't open __no_such_data__.txt") != std::string::npos,
+               "MSG: --data= train-mode passes parsed path");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--data", "__no_such_data2__.txt", "--model=__no_such_model2__.bin"});
+        expect(r.code == 1 && r.out.find("ERROR: can't open __no_such_data2__.txt") != std::string::npos,
+               "MSG: mixed --data space + --model= train-mode passes parsed path");
+    }
+    // AUDIT: --model= must be actually used by train mode (not only --data= dispatch).
+    {
+        const fs::path ds = dir / "tiny_train.txt";
+        const fs::path model_out = dir / "model_from_eq.bin";
+        // Default train config uses ctx=32, so dataset must provide >= 34 tokens.
+        std::string data;
+        for (int i = 0; i < 40; ++i) data += "a b c d e f g h ";
+        expect(write_text(ds, data), "fixture: tiny train dataset written");
+        std::error_code ec; fs::remove(model_out, ec);
+        auto r = run_cli_capture({"shade", "--train",
+                                  (std::string("--data=") + ds.string()).c_str(),
+                                  (std::string("--model=") + model_out.string()).c_str()});
+        expect(r.code == 0, "AUDIT: --train with --data= and --model= exits 0");
+        expect(fs::exists(model_out), "AUDIT: --model= path was used (checkpoint created)");
+    }
 
     // ---- Control: train-mode default path behavior unchanged (not invoked) ----
     // We do not run train mode here; this test only covers CLI inference guards.
