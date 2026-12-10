@@ -39,17 +39,27 @@ int main() {
 
     const fs::path empty = dir / "empty.txt";
     const fs::path short_txt = dir / "short.txt";
+    const fs::path min_txt = dir / "min.txt";
+    const fs::path boundary_txt = dir / "boundary.txt";
     const fs::path ok_txt = dir / "ok.txt";
     const fs::path out_empty = dir / "empty.bin";
     const fs::path out_short = dir / "short.bin";
+    const fs::path out_min = dir / "min.bin";
+    const fs::path out_boundary = dir / "boundary.bin";
     const fs::path out_ok = dir / "ok.bin";
     const fs::path out_bad_complete = dir / "bad_complete.bin";
     const fs::path out_good_complete = dir / "good_complete.bin";
 
     expect(write_text(empty, ""), "fixture: empty dataset written");
-    // With max_len=4 the model needs at least 6 encoded tokens (>= max_len+2).
-    // "a b c" encodes to BOS + 3 words + EOS = 5 tokens => zero windows.
-    expect(write_text(short_txt, "a b c\n"), "fixture: short dataset written");
+    // With max_len=4 a valid window needs ctx+1 = 5 encoded tokens.
+    // "a b" encodes to BOS + 2 words + EOS = 4 tokens => reject.
+    expect(write_text(short_txt, "a b\n"), "fixture: short dataset written (4 tokens)");
+    // "a b c" => BOS + 3 words + EOS = 5 tokens => exactly 1 window.
+    expect(write_text(min_txt, "a b c\n"), "fixture: minimal dataset written (5 tokens)");
+    // "a b c d e" => BOS + 5 words + EOS = 7 tokens. For ctx=4, stride=2:
+    // starts i=0 and i=2 are both valid (last valid needs i+seq_len < size => 2+4 < 7).
+    // Old off-by-one loop (i+seq_len+1 < size) accepted only i=0.
+    expect(write_text(boundary_txt, "a b c d e\n"), "fixture: boundary dataset written (7 tokens)");
     // Enough words to produce training windows for max_len=4.
     expect(write_text(ok_txt,
         "one two three four five six seven eight nine ten "
@@ -65,6 +75,33 @@ int main() {
     cfg.batch_size = 1;
     cfg.verbose = false;
 
+    // ---- T4-03: invalid epochs must be rejected before training side effects ----
+    {
+        const fs::path out_bad_epochs = dir / "bad_epochs.bin";
+        GPTTrainConfig bad0 = cfg;
+        bad0.epochs = 0;
+        std::remove(out_bad_epochs.string().c_str());
+        expect(!train_gpt(ok_txt.string(), out_bad_epochs.string(), false, bad0),
+               "T4-03: epochs=0 is rejected");
+        expect(!fs::exists(out_bad_epochs), "T4-03: epochs=0 does not create checkpoint");
+
+        GPTTrainConfig badneg = cfg;
+        badneg.epochs = -1;
+        std::remove(out_bad_epochs.string().c_str());
+        expect(!train_gpt(ok_txt.string(), out_bad_epochs.string(), false, badneg),
+               "T4-03: epochs=-1 is rejected");
+        expect(!fs::exists(out_bad_epochs), "T4-03: epochs=-1 does not create checkpoint");
+
+        // Resume path also must reject invalid epochs early (no false 'complete').
+        std::remove(out_bad_epochs.string().c_str());
+        expect(train_gpt(ok_txt.string(), out_bad_epochs.string(), false, cfg),
+               "T4-03 setup: valid checkpoint created for resume-control");
+        GPTTrainConfig bad_resume = cfg;
+        bad_resume.epochs = 0;
+        expect(!train_gpt(ok_txt.string(), out_bad_epochs.string(), true, bad_resume),
+               "T4-03: resume with epochs=0 is rejected");
+    }
+
     // ---- T4-01: empty dataset ----
     std::remove(out_empty.string().c_str());
     expect(!train_gpt(empty.string(), out_empty.string(), false, cfg),
@@ -76,6 +113,30 @@ int main() {
     expect(!train_gpt(short_txt.string(), out_short.string(), false, cfg),
            "T4-01: too-short dataset is rejected");
     expect(!fs::exists(out_short), "T4-01: too-short dataset does not create checkpoint");
+
+    // ---- T4-05: exact-minimum dataset (ctx+1 tokens) must produce 1 window ----
+    {
+        std::remove(out_min.string().c_str());
+        int windows = 0;
+        GPTTrainConfig min_cfg = cfg;
+        min_cfg.observed_windows = &windows;
+        expect(train_gpt(min_txt.string(), out_min.string(), false, min_cfg),
+               "T4-05: exact-minimum dataset (ctx+1 tokens) is accepted");
+        expect(windows == 1, "T4-05: exact-minimum dataset produces exactly 1 training window");
+        expect(fs::exists(out_min), "T4-05: exact-minimum dataset writes checkpoint");
+    }
+
+    // ---- T4-05: boundary window (old off-by-one dropped last valid start) ----
+    {
+        std::remove(out_boundary.string().c_str());
+        int windows = 0;
+        GPTTrainConfig bcfg2 = cfg;
+        bcfg2.observed_windows = &windows;
+        expect(train_gpt(boundary_txt.string(), out_boundary.string(), false, bcfg2),
+               "T4-05: boundary dataset is accepted");
+        // 7 tokens, ctx=4, stride=2 => starts 0 and 2 (both valid: i+seq_len < size).
+        expect(windows == 2, "T4-05: boundary dataset produces 2 training windows (includes last valid start)");
+    }
 
     // ---- Control: normal training still works ----
     std::remove(out_ok.string().c_str());

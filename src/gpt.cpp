@@ -774,6 +774,9 @@ struct GPTTrainConfig {
     i32 batch_size = 8;
     size_t max_chars = 100000;
     bool verbose = true;
+    // Optional test/diagnostic sink: number of training windows visited per run.
+    // Null leaves behavior unchanged.
+    int* observed_windows = nullptr;
 };
 
 bool train_gpt(const std::string& data_path, const std::string& model_path,
@@ -783,6 +786,12 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
         if (do_resume) printf("  resuming from %s\n", model_path.c_str());
     }
     setbuf(stdout, NULL);
+
+    if (tcfg.epochs <= 0) {
+        printf("ERROR: invalid epochs %d\n", tcfg.epochs);
+        return false;
+    }
+    if (tcfg.observed_windows) *tcfg.observed_windows = 0; // diagnostic: per-run window count
 
     GPTConfig cfg{};
     Tokenizer tok;
@@ -858,9 +867,10 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
 
     auto data = tok.encode(text);
     if (tcfg.verbose) printf("  encoded: %d tokens\n", (int)data.size());
-    if (data.size() < (size_t)cfg.max_len + 2) {
-        printf("ERROR: dataset too short for training: need at least %d tokens for ctx=%d, got %zu\n",
-               cfg.max_len + 2, cfg.max_len, data.size());
+    const size_t min_tokens = (size_t)cfg.max_len + 1; // one full context + next-token target
+    if (data.size() < min_tokens) {
+        printf("ERROR: dataset too short for training: need at least %zu tokens for ctx=%d, got %zu\n",
+               min_tokens, cfg.max_len, data.size());
         return false;
     }
 
@@ -928,8 +938,10 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
         // for max_len=1. Without a floor the loop never advances and grows
         // `indices` until the process dies; a one-token context uses step 1.
         const size_t stride = seq_len > 1 ? (size_t)(seq_len / 2) : 1;
-        for (size_t i = 0; i + seq_len + 1 < data.size(); i += stride)
+        // Valid window start i needs ids[i + seq_len-1] and target[i + seq_len].
+        for (size_t i = 0; i + (size_t)seq_len < data.size(); i += stride)
             indices.push_back((int)i);
+        if (tcfg.observed_windows) *tcfg.observed_windows += (int)indices.size();
         for (int i = (int)indices.size() - 1; i > 0; i--)
             std::swap(indices[i], indices[shade_rand() % (i + 1)]);
 
