@@ -29,6 +29,7 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <cerrno>
 
 // rand()/srand() keep their state hidden inside the CRT. Wrapping every call
 // on the training path lets a v3 checkpoint store the original seed plus the
@@ -1104,18 +1105,21 @@ int main(int argc, char** argv) {
     bool prompt_seen = false;
     bool data_seen = false;
     bool model_seen = false;
+    bool train_mode_seen = false;
+    bool epochs_seen = false;
+    i32 epochs_value = 12;
 
     auto is_known_flag = [](const std::string& s) {
         return s == "--load" || s == "--prompt" || s == "--data" || s == "--model" ||
-               s == "--train" || s == "--resume" || s == "--continue";
+               s == "--train" || s == "--resume" || s == "--continue" || s == "--epochs";
     };
     auto is_ws_only = [](const std::string& s) {
         for (unsigned char c : s) if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return false;
         return !s.empty();
     };
     auto usage = []() {
-        printf("Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-               "                  --resume|--continue [model.bin] |\n"
+        printf("Usage: shade.exe [--train [data.txt] [model.bin] [--epochs N] |\n"
+               "                  --resume|--continue [model.bin] [--epochs N] |\n"
                "                  --load <model.bin> [--prompt] \"text\"]\n");
     };
     auto err = [&](const char* msg) -> int {
@@ -1140,6 +1144,7 @@ int main(int argc, char** argv) {
             if (has_eq) return err("--train does not take a value");
             train = true;
             resume = false;
+            train_mode_seen = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') data_path = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
         } else if (key == "--resume" || key == "--continue") {
@@ -1147,6 +1152,7 @@ int main(int argc, char** argv) {
             if (has_eq) return err("--resume/--continue does not take a value");
             train = true;
             resume = true;
+            train_mode_seen = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
         } else if (key == "--load") {
             if (load_seen) return err("duplicate --load");
@@ -1166,7 +1172,7 @@ int main(int argc, char** argv) {
             if (!has_eq) ++i;
             model_path = v;
             load_path_seen = true;
-        } else if (key == "--prompt" || key == "--data" || key == "--model") {
+        } else if (key == "--prompt" || key == "--data" || key == "--model" || key == "--epochs") {
             std::string v;
             bool have_v = false;
             if (has_eq) { v = eq_value; have_v = true; }
@@ -1188,11 +1194,25 @@ int main(int argc, char** argv) {
                 data_seen = true;
                 data_path = v;
                 if (!has_eq) ++i;
-            } else {
+            } else if (key == "--model") {
                 if (model_seen) return err("duplicate --model");
                 if (!have_v || v.empty() || (!has_eq && v[0] == '-')) return err("--model requires a value");
                 model_seen = true;
                 model_path = v;
+                if (!has_eq) ++i;
+            } else {
+                if (epochs_seen) return err("duplicate --epochs");
+                if (!have_v || v.empty()) return err("--epochs requires a value");
+                if (!has_eq && v[0] == '-') return err("--epochs requires a value");
+                // Parse integer in [1, INT_MAX], no junk/float/overflow.
+                errno = 0;
+                char* end = nullptr;
+                long parsed = std::strtol(v.c_str(), &end, 10);
+                if (errno != 0 || end == v.c_str() || *end != '\0' || parsed < 1 || parsed > (long)std::numeric_limits<i32>::max()) {
+                    return err("--epochs must be an integer in [1, 2147483647]");
+                }
+                epochs_seen = true;
+                epochs_value = (i32)parsed;
                 if (!has_eq) ++i;
             }
         } else if (!a.empty() && a[0] != '-' && load_seen && !prompt_seen && prompt.empty()) {
@@ -1205,20 +1225,26 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (epochs_seen && !train_mode_seen) {
+        return err("--epochs can only be used with --train or --resume/--continue");
+    }
+
     if (train) {
-        return train_gpt(data_path, model_path, resume) ? 0 : 1;
+        GPTTrainConfig cfg{};
+        cfg.epochs = epochs_value;
+        return train_gpt(data_path, model_path, resume, cfg) ? 0 : 1;
     } else {
         if (!load_path_seen) {
             printf("ERROR: --load requires a model path\n"
-                   "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-                   "                  --resume|--continue [model.bin] |\n"
+                   "Usage: shade.exe [--train [data.txt] [model.bin] [--epochs N] |\n"
+                   "                  --resume|--continue [model.bin] [--epochs N] |\n"
                    "                  --load <model.bin> [--prompt] \"text\"]\n");
             return 1;
         }
         if (prompt.empty()) {
             printf("ERROR: --prompt requires a non-empty prompt\n"
-                   "Usage: shade.exe [--train [data.txt] [model.bin] |\n"
-                   "                  --resume|--continue [model.bin] |\n"
+                   "Usage: shade.exe [--train [data.txt] [model.bin] [--epochs N] |\n"
+                   "                  --resume|--continue [model.bin] [--epochs N] |\n"
                    "                  --load <model.bin> [--prompt] \"text\"]\n");
             return 1;
         }

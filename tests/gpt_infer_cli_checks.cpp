@@ -267,6 +267,88 @@ int main() {
         expect(fs::exists(model_out), "AUDIT: --model= path was used (checkpoint created)");
     }
 
+    // ---- TASK 013 / T4-04: --epochs parsing/validation/dispatch ----
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs requires a value") != std::string::npos,
+               "T4-04: --epochs missing value rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs="});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs requires a value") != std::string::npos,
+               "T4-04: --epochs= empty rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "0"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs must be an integer in [1, 2147483647]") != std::string::npos,
+               "T4-04: --epochs 0 rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "-1"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs requires a value") != std::string::npos,
+               "T4-04: --epochs -1 (flag-like space form) rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs=-1"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs must be an integer in [1, 2147483647]") != std::string::npos,
+               "T4-04: --epochs=-1 rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "abc"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs must be an integer in [1, 2147483647]") != std::string::npos,
+               "T4-04: --epochs abc rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "1.5"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs must be an integer in [1, 2147483647]") != std::string::npos,
+               "T4-04: --epochs 1.5 rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "99999999999999999999"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs must be an integer in [1, 2147483647]") != std::string::npos,
+               "T4-04: --epochs overflow rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "1", "--epochs", "2"});
+        expect(r.code == 1 && r.out.find("ERROR: duplicate --epochs") != std::string::npos,
+               "T4-04: duplicate --epochs rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--epochs", "--data"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs requires a value") != std::string::npos,
+               "T4-04: --epochs followed by flag rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "--prompt", "hello", "--epochs", "100"});
+        expect(r.code == 1 && r.out.find("ERROR: --epochs can only be used with --train or --resume/--continue") != std::string::npos,
+               "T4-04: --epochs is rejected in --load mode");
+    }
+    {
+        const fs::path ds = dir / "tiny_train_epochs.txt";
+        const fs::path model_out = dir / "epochs_cli.bin";
+        std::string data;
+        for (int i = 0; i < 40; ++i) data += "a b c d e f g h ";
+        expect(write_text(ds, data), "T4-04 fixture: tiny train dataset written");
+        std::error_code ec2; fs::remove(model_out, ec2);
+        auto r = run_cli_capture({"shade", "--train",
+                                  "--data", ds.string().c_str(),
+                                  "--model", model_out.string().c_str(),
+                                  "--epochs", "1"});
+        expect(r.code == 0, "T4-04: --train --epochs 1 exits 0");
+        GPTConfig ecfg{}; Tokenizer etok; std::vector<Tensor> ew; GPTResume eres;
+        expect(read_gpt_checkpoint(model_out.string(), ecfg, etok, ew, Tokenizer::MAX_BYTES, &eres) && eres.epoch == 1,
+               "T4-04: --epochs 1 produces checkpoint epoch 1");
+
+        auto r2 = run_cli_capture({"shade", "--resume",
+                                   "--model", model_out.string().c_str(),
+                                   "--data", ds.string().c_str(),
+                                   "--epochs=2"});
+        expect(r2.code == 0, "T4-04: --resume --epochs=2 exits 0");
+        GPTConfig ecfg2{}; Tokenizer etok2; std::vector<Tensor> ew2; GPTResume eres2;
+        expect(read_gpt_checkpoint(model_out.string(), ecfg2, etok2, ew2, Tokenizer::MAX_BYTES, &eres2) && eres2.epoch == 2,
+               "T4-04: resume with larger --epochs continues to epoch 2");
+    }
+
     // ---- Control: train-mode default path behavior unchanged (not invoked) ----
     // We do not run train mode here; this test only covers CLI inference guards.
 

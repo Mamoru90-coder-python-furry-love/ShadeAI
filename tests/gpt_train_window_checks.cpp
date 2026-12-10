@@ -213,6 +213,33 @@ int main() {
     expect(train_gpt(ok_txt.string(), out_good_complete.string(), true, cfg),
            "T4-02 control: legitimate complete checkpoint is accepted");
 
+    // ---- T4-04: epochs are configurable; resume can continue past prior target ----
+    {
+        const fs::path out_epochs = dir / "epochs.bin";
+        std::remove(out_epochs.string().c_str());
+        GPTTrainConfig e1 = cfg;
+        e1.epochs = 1;
+        expect(train_gpt(ok_txt.string(), out_epochs.string(), false, e1),
+               "T4-04: train with --epochs-equivalent cfg.epochs=1 succeeds");
+        GPTConfig ecfg{}; Tokenizer etok; std::vector<Tensor> ew; GPTResume eres;
+        expect(read_gpt_checkpoint(out_epochs.string(), ecfg, etok, ew,
+                                   Tokenizer::MAX_BYTES, &eres) && eres.epoch == 1,
+               "T4-04: checkpoint stores epoch 1 after 1-epoch run");
+
+        GPTTrainConfig e2 = cfg;
+        e2.epochs = 2;
+        expect(train_gpt(ok_txt.string(), out_epochs.string(), true, e2),
+               "T4-04: resume with larger epochs target continues past previous completion");
+        GPTConfig ecfg2{}; Tokenizer etok2; std::vector<Tensor> ew2; GPTResume eres2;
+        expect(read_gpt_checkpoint(out_epochs.string(), ecfg2, etok2, ew2,
+                                   Tokenizer::MAX_BYTES, &eres2) && eres2.epoch == 2 && eres2.has_opt && eres2.t > 0,
+               "T4-04: resumed checkpoint reaches epoch 2 with optimizer state");
+
+        // Default remains 12 when not overridden.
+        GPTTrainConfig def{};
+        expect(def.epochs == 12, "T4-04: default GPTTrainConfig.epochs remains 12");
+    }
+
     if (fails) {
         printf("FAILED: %d\n", fails);
         return 1;
