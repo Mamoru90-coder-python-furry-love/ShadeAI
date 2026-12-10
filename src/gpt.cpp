@@ -27,6 +27,8 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <new>
+#include <stdexcept>
 
 // rand()/srand() keep their state hidden inside the CRT. Wrapping every call
 // on the training path lets a v3 checkpoint store the original seed plus the
@@ -777,6 +779,9 @@ struct GPTTrainConfig {
     // Optional test/diagnostic sink: number of training windows visited per run.
     // Null leaves behavior unchanged.
     int* observed_windows = nullptr;
+    // Optional test-only injection point for deterministic exception-path tests.
+    // Null in production; when set, called after argument validation.
+    void (*test_throw)() = nullptr;
 };
 
 bool train_gpt(const std::string& data_path, const std::string& model_path,
@@ -792,6 +797,9 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
         return false;
     }
     if (tcfg.observed_windows) *tcfg.observed_windows = 0; // diagnostic: per-run window count
+
+    try {
+    if (tcfg.test_throw) tcfg.test_throw(); // test-only injection; no-op in production
 
     GPTConfig cfg{};
     Tokenizer tok;
@@ -1027,6 +1035,13 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
         }
     }
     return true;
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "ERROR: out of memory during training\n");
+        return false;
+    } catch (const std::length_error&) {
+        std::fprintf(stderr, "ERROR: training allocation size is too large\n");
+        return false;
+    }
 }
 
 bool infer_gpt(const std::string& model_path, const std::string& prompt_text) {

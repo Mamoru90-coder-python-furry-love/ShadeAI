@@ -102,6 +102,24 @@ int main() {
                "T4-03: resume with epochs=0 is rejected");
     }
 
+    // ---- T4-06: controlled exception handling (no OOM, test-only hook) ----
+    {
+        const fs::path out_throw = dir / "throw.bin";
+        std::remove(out_throw.string().c_str());
+        GPTTrainConfig bad_alloc_cfg = cfg;
+        bad_alloc_cfg.test_throw = []() { throw std::bad_alloc(); };
+        expect(!train_gpt(ok_txt.string(), out_throw.string(), false, bad_alloc_cfg),
+               "T4-06: std::bad_alloc is caught and returns false");
+        expect(!fs::exists(out_throw), "T4-06: bad_alloc does not create checkpoint");
+
+        std::remove(out_throw.string().c_str());
+        GPTTrainConfig len_cfg = cfg;
+        len_cfg.test_throw = []() { throw std::length_error("test length_error"); };
+        expect(!train_gpt(ok_txt.string(), out_throw.string(), false, len_cfg),
+               "T4-06: std::length_error is caught and returns false");
+        expect(!fs::exists(out_throw), "T4-06: length_error does not create checkpoint");
+    }
+
     // ---- T4-01: empty dataset ----
     std::remove(out_empty.string().c_str());
     expect(!train_gpt(empty.string(), out_empty.string(), false, cfg),
