@@ -349,6 +349,28 @@ int main() {
                "T4-04: resume with larger --epochs continues to epoch 2");
     }
 
+    // ---- TASK 015 / T4-07: conflicting mode flags rejected ----
+    {
+        auto r = run_cli_capture({"shade", "--train", "--load", model.string().c_str(), "hello"});
+        expect(r.code == 1 && r.out.find("ERROR: conflicting mode flags") != std::string::npos,
+               "T4-07: --train + --load rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "hello", "--train"});
+        expect(r.code == 1 && r.out.find("ERROR: conflicting mode flags") != std::string::npos,
+               "T4-07: --load then --train rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--resume", model.string().c_str(), "--load", model.string().c_str(), "hello"});
+        expect(r.code == 1 && r.out.find("ERROR: conflicting mode flags") != std::string::npos,
+               "T4-07: --resume + --load rejected");
+    }
+    {
+        auto r = run_cli_capture({"shade", "--train", "--resume", model.string().c_str()});
+        expect(r.code == 1 && r.out.find("ERROR: conflicting mode flags") != std::string::npos,
+               "T4-07: --train + --resume rejected");
+    }
+
     // ---- TASK 014 / T4-06 follow-up: controlled alloc/length errors (no OOM) ----
     {
         auto rbad = [&](void (*hook)()) -> RunResult {

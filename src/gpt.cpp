@@ -1120,6 +1120,8 @@ int main(int argc, char** argv) {
     bool data_seen = false;
     bool model_seen = false;
     bool train_mode_seen = false;
+    bool train_flag_seen = false;
+    bool resume_flag_seen = false;
     bool epochs_seen = false;
     i32 epochs_value = 12;
 
@@ -1156,20 +1158,27 @@ int main(int argc, char** argv) {
 
         if (key == "--train") {
             if (has_eq) return err("--train does not take a value");
+            if (train_flag_seen || resume_flag_seen) return err("conflicting mode flags");
+            if (load_seen) return err("conflicting mode flags");
             train = true;
             resume = false;
             train_mode_seen = true;
+            train_flag_seen = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') data_path = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
         } else if (key == "--resume" || key == "--continue") {
             // Both spellings are accepted: older launch scripts use --continue.
             if (has_eq) return err("--resume/--continue does not take a value");
+            if (train_flag_seen || resume_flag_seen) return err("conflicting mode flags");
+            if (load_seen) return err("conflicting mode flags");
             train = true;
             resume = true;
             train_mode_seen = true;
+            resume_flag_seen = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
         } else if (key == "--load") {
             if (load_seen) return err("duplicate --load");
+            if (train_flag_seen || resume_flag_seen) return err("conflicting mode flags");
             train = false;
             load_seen = true;
             load_path_seen = false;
