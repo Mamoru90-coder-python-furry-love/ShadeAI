@@ -1045,7 +1045,12 @@ bool train_gpt(const std::string& data_path, const std::string& model_path,
     }
 }
 
-bool infer_gpt(const std::string& model_path, const std::string& prompt_text) {
+static void (*gpt_main_test_throw)() = nullptr; // test-only injection; no-op in production
+
+bool infer_gpt(const std::string& model_path, const std::string& prompt_text,
+               void (*test_throw)() = nullptr) {
+    try {
+    if (test_throw) test_throw(); // test-only injection; no-op in production
     printf("Loading %s ...\n", model_path.c_str());
 
     GPTConfig cfg;
@@ -1092,9 +1097,18 @@ bool infer_gpt(const std::string& model_path, const std::string& prompt_text) {
     }
     printf("\n%s\n", out.c_str());
     return true;
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "ERROR: out of memory during inference\n");
+        return false;
+    } catch (const std::length_error&) {
+        std::fprintf(stderr, "ERROR: inference allocation size is too large\n");
+        return false;
+    }
 }
 
 int main(int argc, char** argv) {
+    try {
+    if (gpt_main_test_throw) gpt_main_test_throw(); // test-only injection; no-op in production
     std::string data_path = "data/tinystories_valid.txt";
     std::string model_path = "gpt_model.bin";
     std::string prompt;
@@ -1251,4 +1265,11 @@ int main(int argc, char** argv) {
         return infer_gpt(model_path, prompt) ? 0 : 1;
     }
     return 0;
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "ERROR: out of memory\n");
+        return 1;
+    } catch (const std::length_error&) {
+        std::fprintf(stderr, "ERROR: allocation size is too large\n");
+        return 1;
+    }
 }

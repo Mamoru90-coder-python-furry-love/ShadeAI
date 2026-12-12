@@ -349,6 +349,47 @@ int main() {
                "T4-04: resume with larger --epochs continues to epoch 2");
     }
 
+    // ---- TASK 014 / T4-06 follow-up: controlled alloc/length errors (no OOM) ----
+    {
+        auto rbad = [&](void (*hook)()) -> RunResult {
+            RunResult rr;
+            const fs::path tmp = fs::temp_directory_path() / "shade_infer_throw_cap.txt";
+            std::error_code ec; fs::remove(tmp, ec);
+            int fd = _open(tmp.string().c_str(), _O_CREAT | _O_TRUNC | _O_WRONLY | _O_BINARY, 0600);
+            if (fd < 0) { rr.code = -999; rr.out = "open-failed"; return rr; }
+            int oldOut = _dup(1); int oldErr = _dup(2);
+            _dup2(fd, 1); _dup2(fd, 2);
+            rr.code = infer_gpt(model.string(), "hello", hook) ? 0 : 1;
+            fflush(stdout); fflush(stderr);
+            _dup2(oldOut, 1); _dup2(oldErr, 2);
+            _close(oldOut); _close(oldErr); _close(fd);
+            std::ifstream in(tmp, std::ios::binary);
+            rr.out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            fs::remove(tmp, ec);
+            return rr;
+        };
+        auto r1 = rbad([](){ throw std::bad_alloc(); });
+        expect(r1.code == 1 && r1.out.find("ERROR: out of memory during inference") != std::string::npos,
+               "T4-06: infer_gpt catches std::bad_alloc and returns false");
+        auto r2 = rbad([](){ throw std::length_error("test length_error"); });
+        expect(r2.code == 1 && r2.out.find("ERROR: inference allocation size is too large") != std::string::npos,
+               "T4-06: infer_gpt catches std::length_error and returns false");
+    }
+    {
+        gpt_main_test_throw = [](){ throw std::bad_alloc(); };
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "hello"});
+        gpt_main_test_throw = nullptr;
+        expect(r.code == 1 && r.out.find("ERROR: out of memory") != std::string::npos,
+               "T4-06: main catches std::bad_alloc and returns 1");
+    }
+    {
+        gpt_main_test_throw = [](){ throw std::length_error("test length_error"); };
+        auto r = run_cli_capture({"shade", "--load", model.string().c_str(), "hello"});
+        gpt_main_test_throw = nullptr;
+        expect(r.code == 1 && r.out.find("ERROR: allocation size is too large") != std::string::npos,
+               "T4-06: main catches std::length_error and returns 1");
+    }
+
     // ---- Control: train-mode default path behavior unchanged (not invoked) ----
     // We do not run train mode here; this test only covers CLI inference guards.
 
